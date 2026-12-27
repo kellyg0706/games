@@ -1,0 +1,1 @@
+{"name": "Groundbreak", "short_name": "Groundbreak", "id": "./", "start_url": "./", "scope": "./", "display": "standalone", "theme_color": "#0f1c27", "background_color": "#0f1c27", "icons": [{"src": "icon180.png", "sizes": "180x180", "type": "image/png"}, {"src": "icon512.png", "sizes": "512x512", "type": "image/png"}]}
