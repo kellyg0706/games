@@ -51,6 +51,8 @@ dialog{border:0;border-top:6px solid var(--red);border-radius:14px;padding:0;wid
 .slide label{display:flex;justify-content:space-between;gap:12px;font-weight:650}.slide label span{font-weight:500;color:var(--soft);text-align:right}.slide input{width:100%;height:32px;accent-color:var(--red);margin:0}
 @media(min-width:560px){.skytop{display:grid;grid-template-columns:290px 1fr;align-items:center}.skytop .row{flex-direction:column;align-items:flex-start;gap:6px}}
 .slimmer .acts { gap: 6px; } .slimmer .b { padding: 6px 11px; min-height: 34px; font-size: 14px; }
+
+#synccode{display:block;width:100%;margin:6px 0 12px;padding:10px 12px;min-height:44px;font-size:16px;border:1px solid var(--soft);border-radius:9px;background:transparent;color:inherit}
 </style><link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon180.png"><link rel="icon" href="icon180.png"><meta name="robots" content="noindex"></head><body>
 <header></header><nav aria-label="Screens"></nav><main></main><footer></footer>
 <dialog id="box"></dialog><div id="toast" role="status"></div><input type="file" id="file" accept=".json,application/json" hidden>
@@ -3572,13 +3574,120 @@ return { market, say, go, input }; };
 if (typeof module !== 'undefined') module.exports = INVESTUI;
 </script>
 <script>
+// Keeps one game in step across devices. Both games include this file.
+// The game always saves on the device first. When sync is on, a compressed copy also goes to a private GitHub project.
+// Rules: never replace a game that has moved on since the last sync without asking, and always keep the one not chosen.
+const SYNC = o => {
+  const API = window.SYNC_API || 'https://api.github.com/repos/kellyg0706/game-saves', FILE = `${API}/contents/${o.name}.save`, ST = `${o.name}.sync`, OTHER = `${o.name}.other`;
+  const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const get = k => { try { return localStorage.getItem(k); } catch { return null; } }, put = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); return true; } catch { return false; } };
+  const parse = t => { try { return JSON.parse(t); } catch { return null; } };
+  const hash = t => { let a = 0xdeadbeef, b = 0x41c6ce57; for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); } a = Math.imul(a ^ a >>> 16, 2246822507) ^ Math.imul(b ^ b >>> 13, 3266489909); b = Math.imul(b ^ b >>> 16, 2246822507) ^ Math.imul(a ^ a >>> 13, 3266489909); return (b >>> 0).toString(36) + (a >>> 0).toString(36) + t.length.toString(36); };
+  const device = /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1) ? 'iPad' : /Macintosh/.test(navigator.userAgent) ? 'Mac' : 'another device';
+  let st = parse(get(ST)) || {}, note = '', clash = null, refused = false, chain = Promise.resolve(), sent = 0, rest = 0, seen = '', away = 0, warned = false;
+  const keep = () => put(ST, JSON.stringify(st)), on = () => !!st.code;
+  const local = () => { const t = get(o.key), g = t && parse(t); return g && o.valid(g) && !(o.blank && o.blank(g)) ? t : null; };
+  const dirty = () => { const t = local(); return !!t && hash(t) !== st.base; };
+  const when = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+  const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+  const pack = async x => { const u = await pipe(new TextEncoder().encode(JSON.stringify(x)), new CompressionStream('gzip')); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
+  const unpack = async b => JSON.parse(new TextDecoder().decode(await pipe(Uint8Array.from(atob(b.replace(/\s/g, '')), c => c.charCodeAt(0)), new DecompressionStream('gzip'))));
+  const call = async (url, more = {}) => {
+    const stop = new AbortController(), t = setTimeout(() => stop.abort(), 20000);
+    try { return await fetch(url, { ...more, cache: 'no-store', signal: stop.signal, headers: { Authorization: `Bearer ${st.code}`, Accept: 'application/vnd.github+json', ...(more.body ? { 'Content-Type': 'application/json' } : {}) } }); } finally { clearTimeout(t); }
+  };
+  const bad = r => Object.assign(new Error('http ' + r.status), { status: r.status });
+  async function pull() { const r = await call(FILE); if (r.status === 404) return null; if (!r.ok) throw bad(r); const j = await r.json(), x = await unpack(j.content), g = x.g === o.name && parse(x.text); if (!g || !o.valid(g)) throw new Error('unreadable'); return { sha: j.sha, ...x, game: g }; }
+  // Answers false when another device saved first, so the caller looks again.
+  async function push(t, sha) {
+    const r = await call(FILE, { method: 'PUT', body: JSON.stringify({ message: `${o.name} from ${device}`, content: await pack({ g: o.name, dev: device, at: Date.now(), label: o.label(parse(t)), text: t }), ...(sha ? { sha } : {}) }) });
+    if (r.status === 409 || r.status === 422) return false; if (!r.ok) throw bad(r);
+    st.sha = (await r.json()).content.sha; st.base = hash(t); st.at = Date.now(); st.last = ''; sent = Date.now(); keep(); return true;
+  }
+  function take(r) { o.apply(r.game); st.sha = r.sha; st.base = hash(get(o.key) || ''); st.at = Date.now(); keep(); }
+  // Puts the game that was not chosen where the player can get it back.
+  const stash = t => { if (o.room) o.room(); return put(OTHER, JSON.stringify({ at: Date.now(), label: o.label(parse(t)), text: t })); };
+
+  async function work() {
+    if (!on()) return;
+    for (let i = 0; i < 4; i++) {
+      const r = await pull(), t = local();
+      if (!on()) return;
+      if (!r) { if (t && !(await push(t))) continue; break; }
+      if (r.sha === st.sha) { if (t && dirty() && !(await push(t, r.sha))) continue; break; }
+      if (t && hash(t) === hash(r.text)) { st.sha = r.sha; st.base = hash(t); st.at = Date.now(); keep(); break; }
+      if (!t || !dirty()) { take(r); o.toast(`Picked up ${r.label} from your ${r.dev}.`); break; }
+      clash = r; note = 'Two different games. Choose which one to carry on with.'; if (!o.busy()) choose(); return;
+    }
+    clash = null; note = ''; warned = refused = false;
+  }
+  const say = e => e.status === 401 ? 'Your sync code has expired or was turned off. Enter a new one.' : e.status === 403 || e.status === 429 ? 'The online copy cannot be changed right now. It will try again.' : e.status === 404 ? 'Your sync code does not have access to the save storage.' : e.message === 'unreadable' ? 'The online copy could not be read, so nothing was changed.' : 'No connection. Your game is safe on this device and will sync later.';
+  const sync = () => chain = chain.then(work).catch(e => { note = say(e); rest = Date.now() + 30000; refused = e.status === 401 || e.status === 404; if (refused && !warned) { warned = true; o.toast(note); } });
+
+  /* Screens */
+  const btn = (k, t, p = '') => `<button class="b ${p}" data-sync="${k}">${t}</button>`;
+  const other = () => parse(get(OTHER));
+  function status() { return !on() ? 'Off. Carry on the same game on your Mac, iPhone and iPad.' : note || (dirty() ? 'On. The newest changes are about to sync.' : st.at ? `On. Last synced ${when(st.at)}.` : 'On.'); }
+  function panel() {
+    const x = other();
+    o.open(`<h2>Play on all your devices</h2><p class="soft" id="syncsay" role="status">${esc(status())}</p>${on() && !refused
+      ? `<div class="choices acts">${clash ? btn('choose', 'Choose a game', 'p') : btn('now', 'Sync now', 'p')}${btn('off', 'Turn off on this device')}</div>`
+      : `<p class="soft">Enter the same sync code on each device. Your game is then kept in your own private storage, and still works with no connection.</p><label for="synccode">Sync code</label><input id="synccode" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="choices acts">${btn('on', 'Turn on sync', 'p')}</div>`}
+      ${x ? `<p class="soft small">Kept from ${when(x.at)}: ${esc(x.label)}.</p><div class="acts">${btn('back', 'Go back to that game')}</div>` : ''}<div class="acts">${o.close}</div>`);
+  }
+  function choose() {
+    if (!clash) return; const t = local(); if (!t) return;
+    o.open(`<h2>Which game do you want?</h2><p class="soft">This device and your ${esc(clash.dev)} both moved on since the last sync. The one you do not pick is kept on this device.</p><div class="choices acts">${btn('theirs', `${esc(clash.label)}<small> from your ${esc(clash.dev)}, ${when(clash.at)}</small>`, 'p')}${btn('mine', `${esc(o.label(parse(t)))}<small> on this ${esc(device)}</small>`)}</div>`);
+  }
+  const act = {
+    panel, choose,
+    now: async () => { const p = document.querySelector('#syncsay'); if (p) p.textContent = 'Syncing…'; await sync(); if (document.querySelector('#syncsay')) panel(); },
+    on: async () => {
+      const code = document.querySelector('#synccode').value.trim(), p = document.querySelector('#syncsay'); if (!code) { p.textContent = 'Paste your sync code first.'; return; }
+      p.textContent = 'Checking the code…'; const was = st; st = { ...st, code };
+      try { const r = await call(API); if (!r.ok) throw bad(r); } catch (e) { st = was; p.textContent = e.status === 401 ? 'That code was not accepted. Copy it again, with nothing missing.' : say(e); return; }
+      if (!keep()) { st = was; p.textContent = 'There is no room to save the code on this device.'; return; }
+      refused = false; await sync(); if (!clash && document.querySelector('#syncsay')) panel(); else if (clash) choose();
+    },
+    off: () => { st = { ...st, code: '' }; clash = null; note = ''; refused = false; keep(); panel(); },
+    theirs: () => { const r = clash, t = local(); if (!r) return; if (t && !stash(t)) { o.toast('There is no room to keep both games, so nothing was changed.'); return; } clash = null; note = ''; o.shut(); take(r); o.toast(`Now playing ${r.label}.`); },
+    mine: async () => { const r = clash; if (!r) return; if (!stash(r.text)) { o.toast('There is no room to keep both games, so nothing was changed.'); return; } clash = null; note = ''; o.shut(); st.sha = r.sha; st.base = ''; keep(); await sync(); if (!note) o.toast('This game is now on all your devices.'); },
+    back: () => { const x = other(), t = local(), g = x && parse(x.text); if (!g || !o.valid(g)) { o.toast('That game could not be read.'); return; } if (t && !stash(t)) { o.toast('There is no room to keep both games, so nothing was changed.'); return; } o.shut(); o.apply(g); o.toast(`Now playing ${x.label}.`); sync(); },
+  };
+  document.addEventListener('click', e => { const b = e.target.closest('[data-sync]'); if (b && !b.disabled) { e.stopPropagation(); act[b.dataset.sync](); } }, true);
+
+  /* Timing: look for a newer game on opening, send changes while playing and on leaving. */
+  const cover = document.createElement('div'); cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:none;align-items:flex-end;justify-content:center;padding:0 0 30vh;touch-action:none'; cover.innerHTML = '<span role="status" style="background:#1d242c;color:#fff;padding:12px 20px;border-radius:12px;font-size:16px">Checking your other devices…</span>';
+  let checking = false;
+  async function look() {
+    if (!on()) return; const free = !navigator.onLine; checking = !free; const show = setTimeout(() => { if (checking) (document.querySelector('dialog[open]') || document.body).append(cover), cover.style.display = 'flex'; }, 150);
+    await Promise.race([sync(), new Promise(r => setTimeout(r, free ? 0 : 5000))]); clearTimeout(show); checking = false; cover.style.display = 'none'; cover.remove();
+  }
+  // A new version of the game may tidy an old save when it opens. That is not playing, so it does not count as a change.
+  const raw = get(o.key); if (on() && raw && hash(raw) === st.base) { o.save(); st.base = hash(get(o.key)); keep(); }
+  setInterval(() => {
+    if (!on() || document.hidden || Date.now() < rest) return; if (clash) { if (!o.busy()) choose(); return; }
+    const t = get(o.key), h = t ? hash(t) : '', still = h === seen; seen = h;
+    if (dirty() ? Date.now() - sent > (still ? 8000 : 60000) : Date.now() - (look.t || 0) > 180000) { look.t = Date.now(); sync(); }
+  }, 5000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { away = Date.now(); o.save(); if (on() && dirty() && !clash) sync(); } else if (Date.now() - away > 3000) look(); });
+  addEventListener('online', () => sync());
+  // The Mac app waits for this before it closes.
+  window.SYNC_LAST = async () => { if (on() && !clash) { o.save(); if (dirty()) await sync(); } return true; };
+  look();
+  return { panel, status, get on() { return on(); }, get checking() { return checking; }, sync };
+};
+</script>
+<script>
 // Screens. Any button with data-do runs that action from the engine.
 (() => {
 const D = H.D, KEY = 'heirloom.save', UN = 'heirloom.undo', $ = q => document.querySelector(q), usd = H.usd;
 const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const read = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }; let saveOk = true; const write = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); saveOk = true; } catch { saveOk = false; } };
 let s = read(KEY, null), undo = read(UN, []), tab = 'story', sub = {}, back = null, hold = false; if (!H.valid(s)) s = null; else H.upgrade(s); if (!Array.isArray(undo)) undo = [];
-const save = () => write(KEY, s), toast = t => { $('#toast').textContent = t; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', 4200); };
+// If the device runs out of room, older undo years go first, never the game itself.
+const save = () => { write(KEY, s); while (!saveOk && undo.length) { undo.shift(); write(UN, undo); write(KEY, s); } }, toast = t => { $('#toast').textContent = t; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', 4200); };
 const cap = t => t.replace(/^./, c => c.toUpperCase()), pc = x => Math.round(x * 100) + '%';
 const B = (label, act, args = [], o = {}) => `<button class="b ${o.p ? 'p' : ''}" data-do="${act}" data-a="${esc(JSON.stringify(args))}" ${o.off ? 'disabled' : ''} ${o.on !== undefined ? `aria-pressed="${!!o.on}"` : ''}>${label}${o.s ? `<small>${o.s}</small>` : ''}</button>`, U = (label, go, id = '', o = {}) => `<button class="b ${o.p ? 'p' : ''}" data-go="${go}" data-id="${esc(id)}" ${o.off ? 'disabled' : ''} ${o.on !== undefined ? `aria-pressed="${!!o.on}"` : ''}>${label}${o.s ? `<small>${o.s}</small>` : ''}</button>`;
 const V = (l, v, c = '') => `<div class="v num"><b class="${c}">${v}</b><small>${l}</small></div>`, row = (t, d, r = '', pre = '') => `<div class="row">${pre}<div class="g"><h3>${t}</h3>${d ? `<p class="soft small">${d}</p>` : ''}</div>${r}</div>`, list = (a, none) => `<div class="list">${a.join('') || `<div class="row soft">${none}</div>`}</div>`, acts = (...a) => `<div class="acts">${a.join('')}</div>`, meter = v => `<div class="meter" role="img" aria-label="${Math.round(v)} of 100"><i style="width:${v}%"></i></div>`;
@@ -3680,7 +3789,7 @@ house() { const h = s.house, e = H.estate(s); return `<h2>House ${esc(h.name)}</
   <h2>Feuds</h2>${list(h.feuds.map(f => row(`The ${f.fam} family`, `Over ${f.why}`, `<div class="v"><small>Bad blood</small>${meter(f.heat)}</div>` + acts(B('Make peace', 'feud', [f.fam, 'peace'], { off: false }), B('Hit back', 'feud', [f.fam, 'hit'], { off: false })))), 'No quarrels. Give it time.')}
   <h2>Those who came before</h2>${list(h.past.slice().reverse().map(p => row(esc(p.name), `${p.born} to ${p.died}. ${esc(p.text)}`, V('left', usd(p.worth)) + V('keepsakes', p.keeps))), 'You are the first page.')}
   <h2>Keepsakes, ${s.keeps.length} of ${Object.keys(D.keeps).length}</h2><div class="cols">${Object.entries(D.keeps).map(([k, x]) => `<div class="list" style="padding:9px 13px;${s.keeps.includes(k) ? 'border-color:var(--gold)' : 'opacity:.62'}"><h3>${x[0]}</h3><p class="soft small">${x[1]}${s.keeps.includes(k) ? '. Earned' : ''}</p></div>`).join('')}</div>
-  <h2>Save</h2>${saveOk ? `<p class="soft">The game saves itself in this ${place}. Save a copy to keep it safe or to move it to another device.</p>` : '<p class="bad">Saving is blocked here. Save a copy before you close the game.</p>'}${acts(U('Save a copy', 'export'), U('Load a save', 'import'), U('Start a new family', 'ask', 'new'))}`; },
+  <h2>Save</h2>${saveOk ? `<p class="soft">The game saves itself in this ${place}. Save a copy to keep it safe or to move it to another device.</p>` : '<p class="bad">Saving is blocked here. Save a copy before you close the game.</p>'}${acts('<button class="b p" data-sync="panel">Play on all your devices</button>', U('Save a copy', 'export'), U('Load a save', 'import'), U('Start a new family', 'ask', 'new'))}`; },
 };
 function draw() { if (!s) { $('header').innerHTML = $('nav').innerHTML = $('main').innerHTML = $('footer').innerHTML = ''; return start(); }
   const role = s.dead ? `Died at ${s.age}` : s.prison ? 'In prison' : s.pol.office && s.pol.office.tier > 3 ? s.pol.office.n : s.ceo ? `Chief executive, ${s.ceo.name}` : s.job ? H.title(s) : s.edu.in ? 'Student' : s.age < 18 ? 'Growing up' : s.co ? `Founder, ${s.co.name}` : 'Between things';
@@ -3694,7 +3803,7 @@ const OUT = { skyStart: ['🏗️', 'Skyscrapers'], skyDo: ['🏙️', 'Skyscrap
 const snap = () => ({ ...s.stat, cash: Math.round(s.cash) }), diff = b => { const a = snap(); return Object.keys(a).filter(k => k === 'cash' ? Math.abs(a.cash - b.cash) >= 1 : Math.abs(a[k] - b[k]) >= 0.75).map(k => k === 'cash' ? `<div class="chg"><span>Cash</span><b class="${a.cash < b.cash ? 'bad' : 'good'}">${a.cash < b.cash ? '−' : '+'}${usd(Math.abs(a.cash - b.cash))}</b></div>` : `<div class="chg"><span>${H.STATS[k]}</span>${bar(a[k])}<b class="${a[k] < b[k] ? 'bad' : 'good'}">${a[k] < b[k] ? '−' : '+'}${Math.abs(Math.round(a[k] - b[k])) || 1}</b></div>`).join(''); };
 const say = ([em, band], text, chg, title = '') => show(`<div class="band"><span>${band}</span></div><h2><span aria-hidden="true">${em}</span>${title ? ' ' + title : ''}</h2><p class="say">${esc(text)}</p>${chg ? `<div class="chgs">${chg}</div>` : ''}<div class="choices"><button class="b p" data-go="close">Okay</button></div>`);
 const box = $('#box'); let locked = false; const show = (h, lock = false) => { locked = lock; box.innerHTML = `<div class="dlg"${matchMedia('(pointer: coarse)').matches ? ' tabindex="-1" autofocus' : ''}>${h}</div>`; box.scrollTop = 0; if (!box.open) box.showModal(); }, shut = () => { locked = false; if (box.open) box.close(); }; const closeB = '<button class="b" data-go="close">Close</button>';
-function start() { show(`<h2>Heirloom</h2><p class="say">One life, then the next. Everything you build, break and owe is handed down.</p><div class="form"><label>First name<input type="text" id="nf" maxlength="20" placeholder="Random"></label><label>Family name<input type="text" id="nl" maxlength="20" placeholder="Random"></label><label>You are<select id="nx"><option value="">Surprise me</option><option value="f">A girl</option><option value="m">A boy</option><option value="x">Nonbinary</option></select></label><label>Born in<select id="nc">${Object.keys(D.cities).map(c => `<option>${c}</option>`).join('')}</select></label><label>Family<select id="ns">${Object.entries(D.starts).map(([k, v]) => `<option value="${k}" ${k === 'modest' ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></label></div><div class="acts"><button class="b p" data-go="born">Be born</button>${U('Load a save', 'import')}${s ? closeB : ''}</div>`, true); }
+function start() { show(`<h2>Heirloom</h2><p class="say">One life, then the next. Everything you build, break and owe is handed down.</p><div class="form"><label>First name<input type="text" id="nf" maxlength="20" placeholder="Random"></label><label>Family name<input type="text" id="nl" maxlength="20" placeholder="Random"></label><label>You are<select id="nx"><option value="">Surprise me</option><option value="f">A girl</option><option value="m">A boy</option><option value="x">Nonbinary</option></select></label><label>Born in<select id="nc">${Object.keys(D.cities).map(c => `<option>${c}</option>`).join('')}</select></label><label>Family<select id="ns">${Object.entries(D.starts).map(([k, v]) => `<option value="${k}" ${k === 'modest' ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></label></div><div class="acts"><button class="b p" data-go="born">Be born</button>${U('Load a save', 'import')}<button class="b" data-sync="panel">Sync with my other devices</button>${s ? closeB : ''}</div>`, true); }
 function ending() { const h = H.heirs(s), e = H.estate(s); show(`<h2>${esc(s.first)} ${esc(s.last)}</h2><p class="soft">${s.year - s.age} to ${s.year}, aged ${s.age}. ${esc(cap(s.cause || ''))}.</p><div class="ribbon"><b>${H.badge(s)[0]}</b><span>${H.badge(s)[2]}</span></div><p class="say">${esc(H.epitaph(s))}</p><div class="list">${row('Left behind', `Estate tax takes ${usd(e.tax)}`, V('net worth', usd(s.end)) + V('keepsakes', s.keeps.length))}</div>${h.length ? `<h3>Carry on as</h3><div class="choices">${h.map(x => `<button class="b" data-go="heir" data-id="${x.p.id}">${esc(x.p.first)}, ${x.p.age}<small>${x.via ? `Grandchild, through ${esc(x.via.first)}` : 'Child'}. Wit ${Math.round(x.p.wit)}, charm ${Math.round(x.p.charm)}, grit ${Math.round(x.p.grit)}.${x.via ? '' : ` Inherits about ${usd(e.share(x.p.id))}.`}</small></button>`).join('')}</div>` : '<p class="soft">There is nobody to carry the name.</p>'}<div class="acts">${U('Start a new family', 'fresh')}${U('Undo a year', 'undo', '', { off: !undo.length })}${closeB}</div>`); }
 function person(id) { const p = H.by(s, +id); if (!p) return; const r = p.rel, fam = ['mother', 'father', 'sibling', 'spouse', 'child'].includes(r), a = (l, k, o) => B(l, 'person', [p.id, k], o), talkB = `<h3>Say or do something</h3><div class="cols">${Object.entries(H.TALK).filter(([k, t]) => t[1].includes(r) && s.age >= t[2] && p.age >= (k === 'story' ? 0 : k === 'lecture' ? 5 : 3) && !(k === 'story' && p.age > 11) && !(k === 'money' && p.age > 20) && !(k === 'back' && H.mate(s)) && (k !== 'intro' || (s.co && !s.co.pub))).map(([k, t]) => { const c = (t[3].match(/cash-(\d+)/) || [])[1]; return a(t[0] + (c ? `, ${usd(+c)}` : ''), k, { off: !!(p.did && p.did[k] === s.age) || (c && s.cash < +c) }); }).join('')}</div>`; show(`<div class="row" style="padding:0">${face(p.id, p.sex, p.age, p.first)}<div class="g"><h2>${esc(p.first)} ${esc(p.last)}</h2><p class="soft">${cap(r === 'fiance' ? 'fiancé' : r)}, ${p.age}${p.job ? `, ${p.job}` : ''}${p.money > 1000 ? `. Has about ${usd(p.money)}` : ''}</p></div></div><div class="cols">${a('Spend time', 'time', { off: false, p: 1 })}${a('Give a gift', 'gift', { off: p.gift === s.age })}${fam ? a('Ask for money', 'ask', { off: p.asked === s.age }) : ''}${s.age >= 18 ? a('Give a tenth of your cash', 'give', { off: s.cash < 10000 }) : ''}${a('Argue', 'argue')}${r === 'partner' ? a('Propose, $4,000', 'propose') : ''}${r === 'fiance' ? a('Get married', 'wed', { p: 1 }) : ''}${['partner', 'fiance', 'spouse'].includes(r) ? a('Try for a child', 'child', { off: s.tried === s.age }) : ''}${r === 'child' ? a('Teach them', 'mentor', { off: false }) : ''}${['partner', 'fiance', 'spouse', 'friend'].includes(r) ? a(r === 'spouse' ? 'Divorce' : 'End it', 'end') : ''}</div>${talkB}<h3>Edit</h3><div class="form">${['bond', 'health', 'wit', 'charm', 'grit'].map(k => `<label>${k === 'bond' ? 'Closeness' : cap(k)}<input type="number" min="0" max="100" value="${Math.round(p[k])}" data-god="${p.id}" data-k="${k}"></label>`).join('')}</div>${closeB}`); person.id = p.id; }
 const trade = (y, sell) => { const h = s.hold[y], i = H.info(y); show(sell ? `<h2>Sell ${i[1]}</h2><p>You own ${usd(h.q * s.mkt.px[y])}. Gains are taxed at 15%.</p><div class="acts">${[0.25, 0.5, 1].map(x => B(x === 1 ? 'Sell it all' : 'Sell ' + pc(x), 'sell', [y, x], { p: x === 1 })).join('')}${closeB}</div>` : `<h2>Buy ${i[1]}</h2><p>One share costs ${px(s.mkt.px[y])}. You have ${usd(s.cash)}.</p><label>Amount in dollars<input type="number" id="amt" min="1" value="${Math.floor(s.cash * 0.25)}" data-y="${y}"></label><p id="amtsay" class="soft">${IU.say(y, Math.floor(s.cash * 0.25))}</p><div class="acts">${U('Buy', 'buyGo', y, { p: 1 })}${[0.5, 1].map(x => U(x === 1 ? 'Use all your cash' : 'Use half', 'amt', x)).join('')}${closeB}</div>`); };
@@ -3710,7 +3819,7 @@ const go = { ...LU.go, ...SU.go, ...IU.go, certGo: k => { sub.school = 'cert'; s
   ipoBox: () => { const v = H.coVal(s.co); show(`<h2>🔔 Take ${esc(s.co.name)} public</h2><p>You sell 15% of the company to anyone who wants it. It is worth ${usd(v)} today. Your own shares are locked up for a year, and from then on you answer to the public.</p><div class="choices">${B('Price it sensibly', 'co', ['ipo', 'safe'], { p: 1, s: `Raises about ${usd(v * 1.05 * 0.17)}. Likely to go well` })}${B('Price it boldly', 'co', ['ipo', 'bold'], { s: `Could raise ${usd(v * 1.35 * 0.17)}. Close to a coin toss` })}</div>${closeB}`); },
   pivotBox: () => show(`<h2>🔀 Change industry</h2><p>You keep the team and lose about 40% of your sales. Demand in the new market could be better or worse.</p><label>New industry<select id="piv">${Object.entries(D.sectors).map(([n, l]) => `<optgroup label="${n}">${l.filter(k => !D.ventures[k][5] && k !== s.co.k).map(k => `<option value="${k}">${D.ventures[k][0]}</option>`).join('')}</optgroup>`).join('')}</select></label><div class="acts">${U('Change course', 'pivotGo', '', { p: 1 })}${closeB}</div>`), pivotGo: () => run('co', ['pivot', $('#piv').value], 1),
   fundGo: () => run('fund', [$('#fundname').value]), petGo: k => run('adoptPet', [k, $('#petname').value]), rehome: id => { const p = s.pets.find(p => p.id === +id); show(`<h2>Find ${esc(p.n)} a new home?</h2><p>You will not see ${esc(p.n)} again.</p><div class="acts">${B('Yes', 'pet', [p.id, 'rehome'], { p: 1 })}${closeB}</div>`); },
-  saveBox: () => show(`<h2>Your game</h2><p class="${saveOk ? 'soft' : 'bad'}">${saveOk ? `The game saves itself in this ${place}.` : 'Saving is blocked here. Save a copy before you close the game.'}</p><h3>Colors</h3><div class="cols">${U('White', 'look', 'white', { on: read('heirloom.look', 'white') === 'white' })}${U('Dark', 'look', 'dark', { on: read('heirloom.look', 'white') === 'dark' })}</div><h3>Save file</h3><p class="soft small">To carry on playing on another device, save a copy here and load it there.</p><div class="choices">${U('Save a copy', 'export', '', { p: 1 })}${U('Load a save', 'import')}${U('Undo a year', 'undo', '', { off: !undo.length })}${U('Start a new family', 'ask', 'new')}</div>${closeB}`), all: () => { sub.all = 1; draw(); }, close: () => { hold = false; const b = back; back = null; shut(); draw(); if (b && !H.current(s)) b(); },
+  saveBox: () => show(`<h2>Your game</h2><p class="${saveOk ? 'soft' : 'bad'}">${saveOk ? `The game saves itself in this ${place}.` : 'Saving is blocked here. Save a copy before you close the game.'}</p><h3>Colors</h3><div class="cols">${U('White', 'look', 'white', { on: read('heirloom.look', 'white') === 'white' })}${U('Dark', 'look', 'dark', { on: read('heirloom.look', 'white') === 'dark' })}</div><h3>Play on all your devices</h3><p class="soft small">${esc(SY.status())}</p><div class="choices"><button class="b p" data-sync="panel">${SY.on ? 'Sync settings' : 'Set up sync'}</button></div><h3>Save file</h3><p class="soft small">Keep a copy somewhere safe, or load one.</p><div class="choices">${U('Save a copy', 'export', '', { p: 1 })}${U('Load a save', 'import')}${U('Undo a year', 'undo', '', { off: !undo.length })}${U('Start a new family', 'ask', 'new')}</div>${closeB}`), all: () => { sub.all = 1; draw(); }, close: () => { hold = false; const b = back; back = null; shut(); draw(); if (b && !H.current(s)) b(); },
   next: () => { if (s.dead) return ending(); const n0 = s.log.length, before = JSON.stringify(s); try { H.step(s); undo.push(before); undo = undo.slice(-8); write(UN, undo); } catch (e) { console.error(e); s = JSON.parse(before); toast('Something went wrong with that year, so it was undone. Nothing was lost.'); } tab = 'story'; save(); const big = s.log.slice(n0).filter(l => ['big', 'keep'].includes(l.k)); hold = big.length > 0 && !s.dead; draw(); scrollTo(0, 0); if (s.dead) ending(); else if (hold) show(`<div class="band"><span>Age ${s.age}</span></div><h2><span aria-hidden="true">📣</span> Big news</h2>${big.map(l => `<p class="say">${l.k === 'keep' ? '🏅 ' : ''}${esc(l.t)}</p>`).join('')}<div class="choices"><button class="b p" data-go="close">Okay</button></div>`); },
   undo: () => { const p = undo.pop(); if (!p) return; s = H.upgrade(JSON.parse(p)); hold = false; back = null; s.flags.god = 1; s.r = (s.r + Date.now()) | 0; write(UN, undo); save(); shut(); draw(); toast(`Back to age ${s.age}.`); },
   answer: i => { const e = H.current(s), b = snap(), r = H.answer(s, +i); save(); shut(); hold = true; draw(); if (r.ok) say(theme(e.id), r.text, diff(b), esc(e.title)); else { hold = false; draw(); } },
@@ -3724,6 +3833,8 @@ function run(k, a, close) { const b = snap(), was = JSON.stringify(s), ids = s.d
 document.addEventListener('click', e => { const b = e.target.closest('button'); if (!b || b.disabled) return; if (b.dataset.go) go[b.dataset.go](b.dataset.id); else if (b.dataset.do) run(b.dataset.do, JSON.parse(b.dataset.a)); });
 document.addEventListener('change', async e => { const t = e.target; if (t.dataset.god) { const r = H.act.god(s, t.dataset.god, t.dataset.k, t.value === '' ? NaN : t.value); if (!r.ok) toast(r.text); save(); const p = box.open && person.id; draw(); if (p && t.dataset.god !== 'me') person(p); } else if (t.id === 'major') sub.major = t.value; else if (t.id === 'bet') sub.bet = +t.value; else if (t.id === 'coname') sub.coname = t.value; else if (t.id === 'ocount') { of.q = Math.max(1, Math.floor(+t.value) || 1); optBox(t.dataset.y); }
   else if (t.id === 'file' && t.files[0]) { const f = t.files[0]; try { const n = JSON.parse(await f.text()); if (!H.valid(n)) throw 0; s = H.upgrade(n); undo = []; write(UN, undo); save(); shut(); draw(); toast(`Welcome back, ${s.first}.`); } catch { toast('That is not a Heirloom save file.'); } t.value = ''; } });
-box.addEventListener('cancel', e => { e.preventDefault(); if (!locked) go.close(); }); document.addEventListener('input', e => { IU.input(e.target); if (e.target.id === 'inv') { const u = H.su(s, +e.target.dataset.u); $('#invsay').textContent = `That buys ${pp(Math.max(0, +e.target.value || 0) / u.val)} of the company.`; } }); addEventListener('pagehide', () => s && save()); draw(); if (s && s.dead) ending();
+box.addEventListener('cancel', e => { e.preventDefault(); if (!locked) go.close(); }); document.addEventListener('input', e => { IU.input(e.target); if (e.target.id === 'inv') { const u = H.su(s, +e.target.dataset.u); $('#invsay').textContent = `That buys ${pp(Math.max(0, +e.target.value || 0) / u.val)} of the company.`; } }); addEventListener('pagehide', () => s && save());
+const SY = SYNC({ name: 'heirloom', key: KEY, valid: H.valid, label: g => `${g.first} ${g.last}, age ${g.age}`, save: () => s && save(), busy: () => box.open, toast, shut, open: h => show(h), close: closeB, room: () => { undo = []; write(UN, undo); }, apply: g => { s = H.upgrade(g); undo = []; write(UN, undo); hold = false; back = null; sub = {}; save(); shut(); draw(); if (s.dead) ending(); } });
+draw(); if (s && s.dead) ending();
 })();</script>
 <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js'); if (navigator.storage && navigator.storage.persist) navigator.storage.persist();</script></body></html>
