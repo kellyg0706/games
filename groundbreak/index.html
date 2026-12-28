@@ -197,11 +197,11 @@ const GB = (() => {
   const buildingValue = (s, p) => free(p) * unitValue(s, p);
   const rentRoll = s => s.projects.reduce((t, p) => t + (p.done ? p.rented * rentPer(s, p) * 0.7 * own(p) : 0), 0);
   const payoff = l => l.overdue + (l.left ? (l.r ? l.pay * (1 - Math.pow(1 + l.r, -l.left)) / l.r : l.pay * l.left) : 0);
-  const debt = s => s.loans.reduce((t, l) => t + payoff(l), 0) + s.biz.reduce((t, b) => t + (b.mortgage ? payoff(b.mortgage) : 0), 0) + X.debt(s);
+  const debt = s => s.loans.reduce((t, l) => t + payoff(l), 0) + s.biz.reduce((t, b) => t + (b.mortgage ? payoff(b.mortgage) : 0), 0) + (s.tax.owed || 0) + X.debt(s);
   const assets = s => s.cash + s.land.reduce((t, l) => t + l.price, 0) + s.biz.reduce((t, b) => t + b.value, 0) +
     s.projects.reduce((t, p) => t + (p.done ? buildingValue(s, p) * 0.94 : p.landCost + p.spent) * own(p), 0) +
     stockValue(s) + s.ventures.reduce((t, v) => t + v.paid, 0) + s.things.reduce((t, i) => t + THINGS[i][1] * 0.8, 0) + X.assets(s);
-  const netWorth = s => assets(s) - debt(s);
+  const netWorth = s => assets(s) - debt(s), taxRate = s => 0.21 * (1 - skill(s, 'accountant') * 0.04) * X.tax(s);
   // No limit on sites, staff or businesses. A bigger office makes the work go faster instead.
   const maxBuilds = () => Infinity, officeSpeed = s => Math.min(0.25, (s.office - 1) * 0.01);
   const maxStaff = () => Infinity;
@@ -290,6 +290,8 @@ const GB = (() => {
     for (const b of s.biz) if (!b.level) b.level = 1;
     if (!s.next) { s.next = { auction: s.day + 1, contract: s.day + 1, deal: s.day + 6, shop: s.day + 25 }; makeAuction(s); makeAuction(s); makeContract(s); makeContract(s); makeDeal(s); }
     for (const l of [...s.lots, ...s.land]) if (!l.near) l.near = makeNear(s);
+    // Older versions turned an unpaid tax bill into a bank loan. It is a plain bill now, without the fees.
+    if (!Number.isFinite(s.tax.owed)) s.tax.owed = 0; for (const l of s.loans.filter(l => l.tax)) s.tax.owed += l.overdue + l.pay * l.left; s.loans = s.loans.filter(l => !l.tax);
     X.upgrade(s); return s;
   }
   const openCities = s => Object.keys(s.cities).filter(c => s.cities[c].open);
@@ -443,8 +445,9 @@ const GB = (() => {
   }
 
   /* ---- one day ---- */
+  // A bank can take a building or a lot over a loan you chose, never one of your businesses.
   function seize(s, l) {
-    const pool = [...s.projects.filter(p => p.done && free(p)).map(p => ({ v: buildingValue(s, p) * own(p), n: p.name, x: () => { p.sold = p.units; p.rented = 0; } })), ...s.land.map(d => ({ v: d.price, n: `the ${d.district} lot`, x: () => { s.land = s.land.filter(y => y !== d); } })), ...s.biz.map(b => ({ v: b.value - (b.mortgage ? payoff(b.mortgage) : 0), n: b.name, x: () => { s.biz = s.biz.filter(y => y !== b); } }))].filter(a => a.v > 0).sort((a, b) => a.v - b.v);
+    const pool = [...s.projects.filter(p => p.done && free(p)).map(p => ({ v: buildingValue(s, p) * own(p), n: p.name, x: () => { p.sold = p.units; p.rented = 0; } })), ...s.land.map(d => ({ v: d.price, n: `the ${d.district} lot`, x: () => { s.land = s.land.filter(y => y !== d); } }))].filter(a => a.v > 0).sort((a, b) => a.v - b.v);
     s.credit = clamp(s.credit - 60, 300, 850);
     const a = pool.find(a => a.v * 0.8 >= l.overdue) || pool[pool.length - 1];
     if (!a) { s.loans = s.loans.filter(x => x !== l); s.credit = 300; say(s, `${BANKS[l.bank].name} wrote off your loan. Your credit is ruined for now.`, 'bad'); return; }
@@ -523,16 +526,18 @@ const GB = (() => {
     for (const p of s.staff) if (s.day >= p.payDay) { p.payDay += 30; book(s, 'Salaries', -p.salary); s.tax.profit -= p.salary; }
     if (s.day % 30 === 0) { const c = s.office * 6000; book(s, 'Office', -c); s.tax.profit -= c; }
     if (s.day >= s.tax.next) {
-      s.tax.next += 90; if (s.pub && s.tax.profit > 0 && s.cash > 0) { const x = Math.min(s.cash, s.tax.profit * s.pub.share * 0.5); book(s, 'Dividends to shareholders', -x); }
+      s.tax.next += 90; const share = s.pub && s.tax.profit > 0 ? s.tax.profit * s.pub.share * 0.5 : 0;
       if (s.tax.profit > 0) {
-        const t = Math.round(s.tax.profit * 0.21 * (1 - skill(s, 'accountant') * 0.04) * X.tax(s)); s.tax.profit = 0; s.stats.taxes += t;
+        const t = Math.round(s.tax.profit * taxRate(s)); s.tax.profit = 0; s.stats.taxes += t;
         if (s.cash >= t) { book(s, 'Tax', -t); say(s, 'Paid the quarterly tax bill.'); }
-        else { const x = Math.max(0, s.cash), rest = t - x; if (x) book(s, 'Tax', -x); s.loans.push({ id: id(s), bank: 0, tax: true, pay: rest / 6 * 1.03, left: 6, next: s.day + 30, overdue: 0, since: 0, r: 0.0085, last: 0 }); say(s, 'Could not pay all the tax. The rest is now a six-month plan.', 'bad'); }
+        else { s.tax.owed += t; say(s, 'There was not enough cash for all of the tax. The rest waits as a bill with no interest, and is paid as money comes in.', 'bad'); }
       }
+      if (share && !s.tax.owed && s.cash > 0) book(s, 'Dividends to shareholders', -Math.min(s.cash, share));
     }
-    // Running below zero: a lender of last resort steps in rather than ending the game.
+    if (s.tax.owed > 0 && s.cash > 0) { const x = Math.min(s.cash, s.tax.owed); s.tax.owed -= x; if (s.tax.owed < 1) { s.tax.owed = 0; say(s, 'The tax bill is fully paid.', 'good'); } book(s, 'Tax', -x); }
+    // Running below zero never borrows. Only you can take out a loan.
     s.broke = s.cash < 0 ? s.broke + 1 : 0;
-    if (s.broke >= 30) { const x = -s.cash + 500e3; s.loans.push({ id: id(s), bank: 2, pay: x * 0.02 / (1 - Math.pow(1.02, -24)), left: 24, next: s.day + 30, overdue: 0, since: 0, r: 0.02, last: 0 }); book(s, 'Loan received', x); s.broke = 0; s.credit = clamp(s.credit - 40, 300, 850); say(s, 'You ran out of cash, so Lantern Capital covered it with an expensive loan.', 'bad'); }
+    if (s.broke === 30) say(s, 'You have been out of cash for a month. Sell something, or choose a loan yourself on the Money screen.', 'bad');
 
     // Auctions, contracts and partners
     for (const a of s.auctions) if (a.leader !== 'you' && rnd(s) < 0.6) { const r = a.bidders.filter(b => b.name !== a.leader && b.max >= a.price + a.step); if (r.length) { a.price += a.leader ? a.step : 0; a.leader = pick(s, r).name; } }
@@ -568,7 +573,7 @@ const GB = (() => {
   }
   function valid(s) { return !!s && s.v === 1 && ['day', 'cash', 'seed', 'nextId', 'office', 'credit', 'price', 'mat'].every(k => Number.isFinite(s[k])) && ['lots', 'land', 'projects', 'biz', 'loans', 'tenders', 'jobs', 'staff', 'candidates', 'offers', 'ledger', 'log', 'goals'].every(k => Array.isArray(s[k])) && !!s.cities && !!s.past; }
   const make = { lot: (s, c) => s.lots.push(makeLot(s, c)), tender: makeTender, contract: makeContract, deal: makeDeal, auction: makeAuction, shop: makeShop, people: makeCandidates };
-  return { X, make, TYPES, AMENITIES, cannot, nearBonus, openCities, fillLots, kit: { book, say, fail, done, id, rnd, between, int, pick, round, clamp, skill }, BIZ, PARTNERS, STOCKS, THINGS, upgrade, own, noun, money, bizIncome, growCost, growGain, BIGGEST, canShare, buyOutCost, buyBackCost, stockValue, BANKS, CITIES, QUALITY, SIZES, PHASES, ROLES, GOALS, goal, START_CASH, startup, create, step, act, plan, offer, refiQuote, officeCost, netWorth, assets, debt, payoff, rentRoll, rentPer, unitValue, buildingValue, free, active, maxBuilds, officeSpeed, maxStaff, psf, valid };
+  return { X, make, TYPES, AMENITIES, cannot, nearBonus, openCities, fillLots, taxRate, kit: { book, say, fail, done, id, rnd, between, int, pick, round, clamp, skill }, BIZ, PARTNERS, STOCKS, THINGS, upgrade, own, noun, money, bizIncome, growCost, growGain, BIGGEST, canShare, buyOutCost, buyBackCost, stockValue, BANKS, CITIES, QUALITY, SIZES, PHASES, ROLES, GOALS, goal, START_CASH, startup, create, step, act, plan, offer, refiQuote, officeCost, netWorth, assets, debt, payoff, rentRoll, rentPer, unitValue, buildingValue, free, active, maxBuilds, officeSpeed, maxStaff, psf, valid };
 })();
 if (typeof module !== 'undefined') module.exports = GB;
 
@@ -885,7 +890,7 @@ if (typeof module !== 'undefined') module.exports = GB;
       if ((s.day - t.done) % YEAR === 0) for (const x of t.tenants) x.rent *= 1.025;
       if (t.naming && s.day >= t.naming.end) { say(s, `${t.naming.n}’s name comes off ${t.name}.`); t.name = t.naming.was; t.naming = null; }
       const flow = (income(s, t) - t.loan * rateOf(t)) / YEAR, me = flow * own(t);
-      if (me >= 0) book(s, 'Skyscraper income', me); else if (s.cash >= -me) book(s, 'Skyscraper income', me); else t.loan -= flow; s.tax.profit += me;
+      book(s, 'Skyscraper income', me); s.tax.profit += me;
       if (t.loan > worth(s, t)) { t.under++; if (t.under === 1) say(s, `${t.name} owes more than it is worth. Pay some of the loan within 120 days, or the lender takes it.`, 'bad'); } else t.under = 0;
     }
     for (const t of s.towers.filter(t => t.under >= 120)) { s.towers = s.towers.filter(x => x !== t); s.credit = clamp(s.credit - 60, 300, 850); say(s, `The lender has taken ${t.name}.`, 'bad'); }
@@ -991,6 +996,13 @@ if (typeof module !== 'undefined') module.exports = GB;
     buyBond(s, i, amt, roll) { if (!TERMS[i]) return fail('That is not on sale.'); if (!(amt >= 100)) return fail('Buy at least $100.'); if (s.cash < amt) return fail('Not enough cash.'); addBond(s, +i, amt, !!roll); book(s, 'Treasuries', -amt); return done(); },
     sellBond(s, bid) { const b = s.bonds.find(x => x.id === bid); if (!b) return fail('You no longer own that.'); const v = bondValue(s, b); s.bonds = s.bonds.filter(x => x !== b); book(s, 'Treasuries', v); s.tax.profit += v - b.cost; s.stats.traded += v - b.cost; return done({ got: v, gain: v - b.cost }); },
     rollBond(s, bid) { const b = s.bonds.find(x => x.id === bid); if (!b) return fail('You no longer own that.'); b.roll = !b.roll; return done({ on: b.roll }); },
+    // Sells an even slice of every holding, then Treasuries, to bring in what is missing
+    raise(s) {
+      const need = Math.max(0, -s.cash) + (s.tax.owed || 0) - Math.max(0, s.cash); if (need < 1) return fail('Nothing is owed.');
+      const all = holding(s, true) + holding(s, false), part = Math.min(1, need / Math.max(1, all)), was = s.cash; if (all >= 1) for (const a of ALL) if (s.stocks[a.k].own) act.sellStock(s, a.k, Math.max(0.01, part));
+      for (const b of s.bonds.slice()) if (s.cash - was < need) act.sellBond(s, b.id);
+      if (s.cash - was < 1) return fail('You have no investments to sell.'); const got = s.cash - was, x = Math.min(Math.max(0, s.cash), s.tax.owed || 0); if (x) { s.tax.owed -= x; if (s.tax.owed < 1) s.tax.owed = 0; book(s, 'Tax', -x); } return done({ got });
+    },
     reinvest(s) { s.mkt.drip = !s.mkt.drip; return done({ on: s.mkt.drip }); },
   });
 
@@ -1013,7 +1025,7 @@ if (typeof module !== 'undefined') module.exports = GB;
       const h = s.stocks[a.k], w = a.d ? a.d * weight(a.d * YEAR) / 100 : 0, own = swing(s) * a.w, fair = Math.log(a.px) + a.up * years + a.b * cycle - w * m.rate, now = Math.log(h.px);
       const move = 0.012 * (fair - now) + a.b * all + (a.i ? by[a.i] : 0) + own - w * (m.rate - was); h.px = Math.max(0.01, h.px * Math.exp(clamp(move, -0.35, 0.3)));
       // Like the real thing, a share is worth less by the dividend on the day it is paid
-      if (a.y && s.day % (YEAR / a.f) === 0) { const part = yieldNow(s, a) / a.f, v = h.own * h.px * part; h.px *= 1 - part; if (v >= 0.01) { paid += v; book(s, 'Dividends received', v); if (a.k !== 'MUB') s.tax.profit += v; if (m.drip) { h.own += v / h.px; h.cost += v; book(s, 'Stocks', -v); } } }
+      if (a.y && s.day % (YEAR / a.f) === 0) { const part = yieldNow(s, a) / a.f, v = h.own * h.px * part; h.px *= 1 - part; if (v >= 0.01) { paid += v; book(s, 'Dividends received', v); if (a.k !== 'MUB') s.tax.profit += v; if (m.drip && !s.tax.owed) { const w = a.k === 'MUB' ? v : v * Math.max(0, 1 - GB.taxRate(s)); h.own += w / h.px; h.cost += w; book(s, 'Stocks', -w); } } }
       if (s.day % 3 === 0) { h.hist.push(Math.round(h.px * 100) / 100); if (h.hist.length > 40) h.hist.shift(); }
     }
     for (const b of s.bonds.slice()) {
@@ -1205,6 +1217,71 @@ if (typeof module !== 'undefined') module.exports = GB;
   GB.GOALS.push(['Win a zoning fight', s => s.stats.zoned >= 1], ['Buy out a rival', s => s.stats.rivals >= 1], ['Open a megaproject of your own', s => s.stats.giga >= 1], ['Own three megaprojects at once', s => s.own && s.own.filter(o => o.done).length >= 3]);
   GB.CITY = { SHOCK, mood, wage, parts, SIDES, zoneOdds, zoneAsk, zoneTop, zoneCost, breakOdds, fee, buyCost, ASK, choices, wording, push, OWN, TITLE, ownPrice, ownIncome, ownWorth, growOwn, visitors, peopleOf, PERKS, perk, TOUGH, LEAST, points, hard, legacy, CH, begin, record };
 })(typeof module !== 'undefined' ? require('./engine.js') : GB);
+
+// The money and family link between Heirloom and Groundbreak. Both games include this file.
+// Each game only ever writes its own save. It reads the other one, so every transfer is a line the sender writes and the receiver ticks off once.
+const LINKING = (() => {
+  const LAST = 400, key = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const fresh = () => ({ id: '', with: '', no: '', o: null, out: [], got: [], sent: 0, took: 0 });
+  const tidy = l => { const f = fresh(), x = l && typeof l === 'object' ? l : {}; for (const k in f) if (x[k] === undefined || (Array.isArray(f[k]) && !Array.isArray(x[k]))) x[k] = f[k]; for (const k of ['sent', 'took']) if (!Number.isFinite(x[k])) x[k] = 0; return x; };
+  // Linked when either side has pressed Link and neither side has said no to the other.
+  const tied = (a, b) => !!(a && b && a.id && b.id && (a.with === b.id || b.with === a.id) && a.no !== b.id && b.no !== a.id);
+  const send = (l, a, id) => { l.out.push({ i: id, a, to: l.with }); l.sent += a; };
+  // Lines the other game has already ticked off can go, once the list gets long.
+  const prune = (l, p) => { if (l.out.length > 40 && p && Array.isArray(p.got)) { const g = new Set(p.got); l.out = l.out.filter((x, i) => i > l.out.length - 40 || !g.has(x.i)); } };
+  // Everything sent to us that has not arrived yet.
+  const fetch = (l, p) => { let t = 0; for (const x of Array.isArray(p.out) ? p.out : []) if (x && x.to === l.id && Number.isFinite(x.a) && x.a > 0 && !l.got.includes(x.i)) { l.got.push(x.i); t += x.a; } if (l.got.length > LAST) l.got = l.got.slice(-LAST); l.took += t; return t; };
+  const waiting = (l, p) => { const g = new Set(p && Array.isArray(p.got) ? p.got : []); return l.out.filter(x => x.to === l.with && !g.has(x.i)).reduce((t, x) => t + x.a, 0); };
+  // After going back in time in the same game, money already sent stays sent and money already received stays received.
+  const carry = (was, now) => { if (!was || !now || !was.id || (now.id && was.id !== now.id)) return 0; let d = 0; now.id = was.id; const had = new Set(now.out.map(x => x.i)), got = new Set(now.got);
+    for (const x of was.out) if (!had.has(x.i)) { now.out.push(x); now.sent += x.a; d -= x.a; } const extra = was.got.filter(i => !got.has(i)); if (extra.length) { const t = Math.max(0, was.took - now.took); now.got = [...now.got, ...extra].slice(-LAST); now.took += t; d += t; }
+    now.with = was.with; now.no = was.no; if (was.o) now.o = was.o; return d; };
+  return { key, fresh, tidy, tied, send, prune, fetch, waiting, carry };
+})();
+if (typeof module !== 'undefined') module.exports = LINKING;
+
+/* Groundbreak: the Heirloom family that owns this company. Money both ways, and one of them can run the place. */
+((GB) => {
+  const LK = typeof LINKING !== 'undefined' ? LINKING : require('../../Game Apps/Shared/link.js'), { X, act, money } = GB, { book, say, fail, done } = GB.kit, old = { up: X.upgrade, speed: X.speed };
+  const str = (v, n = 40) => typeof v === 'string' ? v.replace(/[<>&{}"]/g, '').slice(0, n) : '', num = v => Number.isFinite(v) ? v : 0;
+  const KIN = { spouse: 'spouse', child: 'child', sibling: 'sibling', mother: 'mother', father: 'father' };
+  // What this game needs to know about the family, read from Heirloom's saved game
+  function read(g) {
+    const st = g.stat || {}, nw = Array.isArray(g.nw) && g.nw.length ? num(g.nw[g.nw.length - 1].w) : num(g.cash), me = { id: num(g.me), n: str(g.first), age: num(g.age), rel: 'head', w: num(st.wit), g: num(st.grit) };
+    const l = (Array.isArray(g.people) ? g.people : []).filter(p => p && p.alive !== false && KIN[p.rel]).map(p => ({ id: num(p.id), n: str(p.first), age: num(p.age), rel: p.rel, w: num(p.wit), g: num(p.grit) })), order = Object.keys(KIN);
+    return { house: str((g.house || {}).name) || str(g.last), last: str(g.last), gen: num((g.house || {}).gen) || 1, year: num(g.year), nw: Math.round(nw), all: [me, ...l.sort((a, b) => order.indexOf(a.rel) - order.indexOf(b.rel) || b.age - a.age).slice(0, 13)] };
+  }
+  const head = f => f.all[0], person = (f, id) => f.all.find(p => p.id === id);
+  // A clever, stubborn relative makes the crews up to 10% faster
+  const skill = p => Math.max(0.02, Math.min(0.1, 0.02 + (p.w + p.g) / 200 * 0.08));
+  X.speed = s => { const a = old.speed(s), r = s.fam && s.fam.with && s.fam.run; return r ? 1 - (1 - a) * (1 - r.k) : a; };
+  X.upgrade = s => { old.up(s); s.fam = LK.tidy(s.fam); if (s.fam.run === undefined) s.fam.run = null; };
+  // Looks at Heirloom's saved game. Safe to call as often as you like. Answers with what is new.
+  function hear(s, g) {
+    const l = s.fam, p = g && g.gb, out = []; if (!l || !l.id || !p || !p.id || !Array.isArray(g.people) || (s.ch && !s.ch.over)) return out;
+    const tell = (t, k) => { say(s, t, k); out.push(t); };
+    if (!LK.tied(l, p)) { if (l.with === p.id && p.no === l.id) { l.with = ''; l.o = null; l.run = null; tell('The family unlinked itself from the company.', 'bad'); } return out; }
+    if (l.with !== p.id) { l.with = p.id; l.o = null; l.run = null; }
+    const f = read(g), was = l.o;
+    if (JSON.stringify(f) !== JSON.stringify(was)) {
+      l.o = f; out.push(''); const h = head(f);
+      if (!was) tell(`${h.n} ${f.last} and family now own ${s.company}.`, 'good');
+      else if (head(was).id !== h.id || was.gen !== f.gen) tell(`${head(was).n} ${was.last} has died. ${h.n} ${f.last}, ${h.age}, inherits ${s.company}.`, 'info');
+      if (l.run) { const r = person(f, l.run.id); if (!r || r.n !== l.run.p) { tell(`${l.run.n} no longer runs the company.`, 'bad'); l.run = null; } else l.run.k = skill(r); }
+    }
+    const got = LK.fetch(l, p); if (got) { book(s, 'Invested by the family', got); tell(`The family puts ${money(got)} into the company.`, 'good'); }
+    LK.prune(l, p); return out;
+  }
+  Object.assign(act, {
+    famLink(s, id) { if (!id) return fail('Open Heirloom once first, so it can be found.'); if (s.ch && !s.ch.over) return fail('Finish this challenge first. Challenges are played on their own.'); s.fam.with = id; s.fam.no = ''; s.fam.o = null; s.fam.run = null; return done(); },
+    famCut(s) { const l = s.fam; if (!l.with) return fail('Nothing is linked.'); l.no = l.with; l.with = ''; l.o = null; l.run = null; return done(); },
+    famPay(s, amt, id) { const l = s.fam; amt = Math.floor(+amt); if (!l.with || !l.o) return fail('Link your family first.'); if (!(amt >= 1) || !id) return fail('Enter an amount.'); if (s.cash < amt) return fail('Not enough cash.'); LK.send(l, amt, id); book(s, 'Paid to the family', -amt); say(s, `Paid the family ${money(amt)}.`); return done({ paid: amt }); },
+    famRun(s, id) { const l = s.fam; if (!l.o) return fail('Link your family first.'); if (+id < 0) { if (!l.run) return fail('Nobody is running it.'); say(s, `${l.run.n} steps down.`); l.run = null; return done(); } const p = person(l.o, +id); if (!p) return fail('They are not in the family any more.'); if (p.age < 18) return fail(`${p.n} is ${p.age}. They can start at 18.`); l.run = { id: p.id, p: p.n, n: `${p.n} ${l.o.last}`, k: skill(p) }; say(s, `${l.run.n} now runs ${s.company}.`, 'good'); return done(); },
+  });
+  // Going back to a backup keeps money already sent and received in step with the other game
+  const carry = (was, now) => { const d = LK.carry(was.fam, now.fam); if (d) book(now, d < 0 ? 'Paid to the family' : 'Invested by the family', d); return d; };
+  GB.FAMILY = { hear, read, skill, head, person, carry, waiting: (s, g) => LK.waiting(s.fam, g && g.gb), key: LK.key, ready: s => { if (!s.fam.id) { s.fam.id = LK.key(); return true; } return false; } };
+})(typeof module !== 'undefined' ? require('./engine.js') : GB);
 </script><script>
 /* Groundbreak: every drawing in the game, made here from plain shapes. */
 const ART = (() => {
@@ -1330,7 +1407,7 @@ const SKYUI = u => {
   }
 
   /* Designing */
-  const fresh = x => ({ sky: x.id, kind: 0, floors: Math.max(K.LEAST, Math.min(x.zoned, 40)), cover: 70, frame: -1, skin: 0, crown: 0, cls: 1, extras: [], part: 0, loan: 50, client: 0, name: '' });
+  const fresh = x => ({ sky: x.id, kind: 0, floors: Math.max(K.LEAST, Math.min(x.zoned, 40)), cover: 70, frame: -1, skin: 0, crown: 0, cls: 1, extras: [], part: 0, loan: 0, client: 0, name: '' });
   const spec = f => ({ kind: KI[f.kind], floors: f.floors, cover: f.cover / 100, frame: f.frame < 0 ? '' : FR[f.frame], skin: SK[f.skin], crown: CR[f.crown], cls: f.cls, extras: f.extras, share: SHARES[f.part], loan: f.loan / 100, client: f.client, name: f.name });
   const slide = (f, key, label, min, max, text, step = 1) => `<div class="slide"><label for="r-${key}">${label}<span id="t-${key}">${text}</span></label><input type="range" id="r-${key}" data-range="${key}" min="${min}" max="${max}" step="${step}" value="${f[key]}"></div>`;
   function design() {
@@ -1525,10 +1602,36 @@ const CITYUI = u => {
     ['wreck', '🌪️', 'Still standing', 'Come through 5 disasters', n(s => s.stats.disasters >= 5)], ['leg1', '🧳', 'Start again', 'Sell your empire and start over', n(s => s.leg && s.leg.n >= 1)], ['leg3', '♾️', 'Serial founder', 'Start over 3 times', n(s => s.leg && s.leg.n >= 3)], ['ch1', '🎯', 'Against the odds', 'Win a challenge', n(s => s.ch && s.ch.over === 'won')], ['ch800', '🏅', 'Made it look easy', 'Score 800 or more in a challenge', n(s => s.ch && s.ch.over === 'won' && s.ch.score >= 800)] ];
   const num = v => Math.round(v).toLocaleString('en-US'), firstDay = (s, v) => s.nwh.length > 1 && s.nwh[0].w < v && s.first === 1 ? (s.nwh.find(x => x.w >= v) || {}).d : undefined, REC = [['worth', 'Highest net worth', s => Math.max(0, NW(s)) || undefined, usd], ['mil', 'Fastest to $100M', s => firstDay(s, 1e8), v => `Day ${num(v)}`, 1], ['bil', 'Fastest to $1B', s => firstDay(s, 1e9), v => `Day ${num(v)}`, 1], ['built', 'Most buildings finished', s => s.stats.built || undefined, num], ['sold', 'Most homes sold', s => s.stats.sold || undefined, num], ['tall', 'Tallest tower', s => s.stats.skyTop || undefined, v => `${num(v)} meters`], ['rent', 'Highest rent in a month', s => GB.rentRoll(s) || undefined, usd], ['tax', 'Most tax paid', s => s.stats.taxes || undefined, usd], ['own', 'Most megaprojects opened', s => s.stats.giga || undefined, num], ['leg', 'Companies sold', s => s.leg ? s.leg.n : undefined, num]];
   let IDX = null; const index = () => { if (IDX) return IDX; const o = [], t = (a, d, k, tab, top) => o.push({ t: a, d, k, top, go: () => u.run('tab', tab) }), a = (n2, d, k, act, id, top) => o.push({ t: n2, d, k, top, go: () => u.run(act, id) });
-    for (const x of [['Living city map', 'Land', 'skyline buildings watch see', 'live', 1], ['City hall', 'Land', 'mayor politics zoning rent control tax break protest election council', 'hall', 1], ['Rivals', 'Deals', 'competitors buyout poach truce takeover', 'rivals', 1], ['Megaprojects you own', 'Projects', 'airport casino theme park city stadium moon spaceport port island', 'own', 1], ['The economy', 'Money', 'recession inflation interest rates unemployment', 'eco', 1], ['Net worth chart', 'Money', 'history graph rich', 'nw', 1], ['Trophies and records', 'Company', 'achievements awards best', 'tro', 1], ['Challenge modes', 'Company', 'score debt no loans billionaire', 'ch', 1], ['Legacy: sell and start again', 'Company', 'prestige restart new game bonus', 'leg', 1], ['Buy land', 'Land', 'lots build new project', 'city', 1], ['Your buildings', 'Projects', 'sell rent apartments', 'buildings', 1], ['Skyscrapers', 'Projects', 'tower downtown headquarters', 'sky', 1], ['Contracts and tenders', 'Projects', 'public works government private clients', 'tenders', 1], ['Insurance', 'Projects', 'disaster storm strengthen', 'safety'], ['Auctions', 'Deals', 'bid', 'auctions', 1], ['Partners', 'Deals', 'invest share', 'partners'], ['Companies abroad', 'Deals', 'london berlin dubai germany uk', 'abroad'], ['Businesses', 'Empire', 'buy shop income', 'business', 1], ['Equipment', 'Empire', 'crane truck machines', 'gear'], ['Factories', 'Empire', 'materials concrete steel', 'plants'], ['Online store', 'Empire', 'warehouse orders ads', 'web'], ['Coach company', 'Empire', 'bus route', 'coach'], ['Soccer club', 'Empire', 'team players stadium', 'club'], ['Loans and cash', 'Money', 'bank borrow refinance credit debt', 'money', 1], ['Stocks', 'Money', 'shares invest dividend go public', 'stocks', 1], ['ETFs', 'Money', 'funds index', 'etfs'], ['Treasuries', 'Money', 'bonds bills notes', 'bonds'], ['League and ranking', 'Money', 'table prize', 'league'], ['Your team', 'Company', 'staff hire salary office', 'team', 1], ['Collection', 'Company', 'cars yacht jet watch', 'garage'], ['Goals', 'Company', 'targets', 'goals'], ['Save, load and sync', 'Company', 'export import backup devices iphone ipad', 'goals', 1], ['Start over', 'Company', 'new game day 1 reset', 'goals'], ['Sound and vibration', 'Company', 'mute noise haptics', 'goals']]) t(...x);
+    for (const x of [['Living city map', 'Land', 'skyline buildings watch see', 'live', 1], ['City hall', 'Land', 'mayor politics zoning rent control tax break protest election council', 'hall', 1], ['Rivals', 'Deals', 'competitors buyout poach truce takeover', 'rivals', 1], ['Megaprojects you own', 'Projects', 'airport casino theme park city stadium moon spaceport port island', 'own', 1], ['The economy', 'Money', 'recession inflation interest rates unemployment', 'eco', 1], ['Net worth chart', 'Money', 'history graph rich', 'nw', 1], ['Trophies and records', 'Company', 'achievements awards best', 'tro', 1], ['Challenge modes', 'Company', 'score debt no loans billionaire', 'ch', 1], ['Legacy: sell and start again', 'Company', 'prestige restart new game bonus', 'leg', 1], ['Your Heirloom family', 'Company', 'link connect games owner heir pay dividend invest run boss', 'fam', 1], ['Buy land', 'Land', 'lots build new project', 'city', 1], ['Your buildings', 'Projects', 'sell rent apartments', 'buildings', 1], ['Skyscrapers', 'Projects', 'tower downtown headquarters', 'sky', 1], ['Contracts and tenders', 'Projects', 'public works government private clients', 'tenders', 1], ['Insurance', 'Projects', 'disaster storm strengthen', 'safety'], ['Auctions', 'Deals', 'bid', 'auctions', 1], ['Partners', 'Deals', 'invest share', 'partners'], ['Companies abroad', 'Deals', 'london berlin dubai germany uk', 'abroad'], ['Businesses', 'Empire', 'buy shop income', 'business', 1], ['Equipment', 'Empire', 'crane truck machines', 'gear'], ['Factories', 'Empire', 'materials concrete steel', 'plants'], ['Online store', 'Empire', 'warehouse orders ads', 'web'], ['Coach company', 'Empire', 'bus route', 'coach'], ['Soccer club', 'Empire', 'team players stadium', 'club'], ['Loans and cash', 'Money', 'bank borrow refinance credit debt', 'money', 1], ['Stocks', 'Money', 'shares invest dividend go public', 'stocks', 1], ['ETFs', 'Money', 'funds index', 'etfs'], ['Treasuries', 'Money', 'bonds bills notes', 'bonds'], ['League and ranking', 'Money', 'table prize', 'league'], ['Your team', 'Company', 'staff hire salary office', 'team', 1], ['Collection', 'Company', 'cars yacht jet watch', 'garage'], ['Goals', 'Company', 'targets', 'goals'], ['Save, load and sync', 'Company', 'export import backup devices iphone ipad', 'goals', 1], ['Start over', 'Company', 'new game day 1 reset', 'goals'], ['Sound and vibration', 'Company', 'mute noise haptics', 'goals']]) t(...x);
     for (const k in C) o.push({ t: C[k].name, d: 'A city', k: C[k].d.map(d => d[0]).join(' '), go: () => S().cities[k].open ? u.run('visit', k) : u.run('openAsk', k) }); for (const x of GB.MARKET.ALL) a(`${x.n} (${x.k})`, x.etf ? 'An ETF you can buy' : 'A stock you can buy', '', 'stockAsk', x.k); for (const k in K.OWN) t(K.OWN[k][0], 'A megaproject', K.OWN[k][1], 'own'); for (const k in GB.TYPES) t(GB.TYPES[k].name, 'A kind of building', GB.TYPES[k].about, 'city'); for (const k in K.CH) a(K.CH[k].n, 'A challenge', K.CH[k].d, 'chAsk', k); for (const k in GB.BIZ) t(GB.BIZ[k][0], 'A business', '', 'business'); return IDX = o; };
-  const GUIDE = () => [['🏗️', 'Buy, build, sell', ['Pick a lot on the Land screen, choose what to build, and check the expected profit before you buy.', 'When it is finished, sell the homes one by one or rent them out.'], 'Show me the land', () => u.run('tab', 'city')], ['⏩', 'You control time', ['Use 1×, 3× and 8× at the top. The game stays at the speed you pick, even when something needs a decision.', 'Decisions wait on every screen, at the top. If you never answer, the calm choice is made for you.']], ['🏦', 'Mind the cash', ['Crews are paid every day. If the cash runs out, work stops.', 'Keep enough for the monthly bills and the tax bill every 90 days. Banks can seize a building after 120 days of missed payments.'], 'Show me loans and cash', () => u.run('tab', 'money')], ['📉', 'Watch the economy', ['In a boom, homes sell fast and loans get dear. In a recession, land, crews and loans are cheap.', 'The builders who do best buy in the bad years and sell in the good ones.'], 'Show me the economy', () => u.run('tab', 'eco')], ['🏛️', 'City hall and rivals', ['A mayor who trusts you says yes to taller buildings and lower taxes. Neighbors who like you protest less.', 'Rivals bid against you and try to hire your people. Make peace, or buy them out.'], 'Show me city hall', () => u.run('tab', 'hall')], ['🏙️', 'Watch it grow', ['The city map shows everything you build going up, with cranes, traffic and lights.', 'Later come skyscrapers, airports, theme parks and a whole city with your name on it.'], 'Show me the map', () => u.run('tab', 'live')], ['🔍', 'Lost? Search', ['The magnifying glass at the top finds any screen, city, stock or building type.', 'The trophy next to it opens your trophy room, which stays with you in every game.']]];
+  const GUIDE = () => [['🏗️', 'Buy, build, sell', ['Pick a lot on the Land screen, choose what to build, and check the expected profit before you buy.', 'When it is finished, sell the homes one by one or rent them out.'], 'Show me the land', () => u.run('tab', 'city')], ['⏩', 'You control time', ['Use 1×, 3× and 8× at the top. The game stays at the speed you pick, even when something needs a decision.', 'Decisions wait on every screen, at the top. If you never answer, the calm choice is made for you.']], ['🏦', 'Mind the cash', ['Crews are paid every day. If the cash runs out, work stops.', 'Tax is due every 90 days. If you are short, it waits as a bill with no interest. The game never takes out a loan for you, and a bank can never take your businesses.'], 'Show me loans and cash', () => u.run('tab', 'money')], ['📉', 'Watch the economy', ['In a boom, homes sell fast and loans get dear. In a recession, land, crews and loans are cheap.', 'The builders who do best buy in the bad years and sell in the good ones.'], 'Show me the economy', () => u.run('tab', 'eco')], ['🏛️', 'City hall and rivals', ['A mayor who trusts you says yes to taller buildings and lower taxes. Neighbors who like you protest less.', 'Rivals bid against you and try to hire your people. Make peace, or buy them out.'], 'Show me city hall', () => u.run('tab', 'hall')], ['👪', 'Your Heirloom family', ['Link the two games and the family you play in Heirloom owns this company.', 'Pay them, let them invest, and choose which of them runs it.'], 'Show me the family', () => u.run('tab', 'fam')], ['🏙️', 'Watch it grow', ['The city map shows everything you build going up, with cranes, traffic and lights.', 'Later come skyscrapers, airports, theme parks and a whole city with your name on it.'], 'Show me the map', () => u.run('tab', 'live')], ['🔍', 'Lost? Search', ['The magnifying glass at the top finds any screen, city, stock or building type.', 'The trophy next to it opens your trophy room, which stays with you in every game.']]];
   return { views, go, alerts, TRO, REC, index, GUIDE, use: x => { X = x; }, after: () => { const c = document.querySelector('.chips.one [aria-pressed=true]'); if (c && c.parentNode.dataset.at !== u.city) { c.parentNode.dataset.at = u.city; c.parentNode.scrollLeft = c.offsetLeft - c.parentNode.offsetLeft - 60; } const h = document.querySelector('#livehost'); if (h) LIVE.mount(h, S(), u.city, focus); } };
+};
+
+/* Groundbreak: the Family screen under Company. */
+const FAMILYUI = u => {
+  const F = GB.FAMILY, { esc, usd, btn, val, tell } = u, S = () => u.s, row = (h, t, r = '') => `<div class="row"><div class="g"><h3>${h}</h3>${t ? `<p class="soft small">${t}</p>` : ''}</div>${r}</div>`, REL = { head: 'Head of the family', spouse: 'Spouse', child: 'Child', sibling: 'Sibling', mother: 'Mother', father: 'Father' };
+  const amount = t => { const m = String(t).replace(/[$,\s]/g, '').match(/^(\d*\.?\d+)([kmbt])?$/i); return m ? Math.floor(parseFloat(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[(m[2] || '').toLowerCase()] || 1)) : 0; };
+  const views = { fam() {
+    const s = S(), l = s.fam, f = l.o, y = u.sync(), g = y && y.mate && y.mate.game, on = y && y.on, p = g && g.gb && g.gb.id;
+    if (!l.with || !f) { const r = p && F.read(g), h = r && F.head(r);
+      return `<div><h2>Your Heirloom family</h2><p class="soft">Link the family you play in Heirloom and they own this company. Pay them from the profits, let them invest, and pick one of them to run it.</p></div>${!on ? `<p class="empty">Turn on sync in both games first. That is how they find each other.</p><div class="acts">${btn('famSync', 0, 'Turn on sync', 'p')}</div>`
+        : p ? `<div class="list">${row(`${esc(h.n)} ${esc(r.last)}`, `Age ${h.age}, generation ${r.gen} of House ${esc(r.house)}`, val('net worth', usd(r.nw)))}</div>${g.gb.no === l.id ? '<p class="soft">Heirloom turned the link off. Press Link there, under Business and Groundbreak company.</p>' : ''}<div class="acts">${btn('famLink', p, l.with ? 'Linking…' : 'Make them the owners', 'p', l.with ? 'disabled' : '')}${btn('famLook', 0, 'Look again')}</div>`
+        : `<p class="empty">${y.mateNote === 'away' ? 'There is no connection right now.' : 'Your Heirloom family has not been seen yet. Open Heirloom, play a year so it syncs, then look again.'}</p><div class="acts">${btn('famLook', 0, 'Look again', 'p')}</div>`}`; }
+    const h = F.head(f), w = F.waiting(s, g), c = Math.max(0, s.cash), gone = p && p !== l.with;
+    return `<div><h2>House ${esc(f.house)}</h2><p class="soft">${esc(h.n)} ${esc(f.last)}, ${h.age}, owns ${esc(s.company)}. Generation ${f.gen}.</p></div>${gone ? '<p class="soft">Heirloom is playing a different family right now. These are the last known details.</p>' : ''}
+      <div class="list"><div class="row">${val('family net worth', usd(f.nw))}${val('paid to them', usd(l.sent))}${val('invested by them', usd(l.took), 'good')}${w ? val('waiting for Heirloom', usd(w)) : ''}</div></div>
+      <h2>Pay the family</h2><p class="soft">It leaves your cash now and reaches Heirloom the next time that game looks. Paying the family does not lower your tax.</p><div class="acts">${[['10%', .1], ['25%', .25], ['Half', .5], ['All of it', 1]].map(([t, k]) => btn('famPay', k, `${t}, ${usd(Math.floor(c * k))}`, '', c * k < 1 ? 'disabled' : '')).join('')}</div>
+      <div><label for="famamt">Another amount</label><input id="famamt" type="text" inputmode="decimal" placeholder="250M" autocomplete="off"></div><div class="acts">${btn('famPay', 'x', 'Pay it', 'p', c < 1 ? 'disabled' : '')}</div>
+      <h2>Who runs the company</h2><p class="soft">Whoever you choose makes your crews faster. Wit and grit are what count.</p><div class="list">${f.all.map(q => { const it = l.run && l.run.id === q.id; return row(`${esc(q.n)} ${q.rel === 'head' || q.rel === 'child' ? esc(f.last) : ''}`, `${REL[q.rel]}, ${q.age}`, val('faster crews', q.age < 18 ? 'At 18' : `${Math.round(F.skill(q) * 100)}%`) + `<div class="acts">${it ? btn('famRun', -1, 'Step down') : btn('famRun', q.id, 'Put in charge', '', q.age < 18 ? 'disabled' : '')}</div>`); }).join('')}</div>
+      <div class="acts">${btn('famLook', 0, 'Look for news')}${btn('famCutAsk', 0, 'Unlink the games')}</div>`;
+  } };
+  const go = {
+    famSync: () => u.sync().panel(), famLook: async () => { u.toast('Looking…'); await u.sync().ask(); u.toast(u.sync().mate ? 'Up to date.' : 'Nothing found yet.'); u.draw(); },
+    famLink: id => { tell(GB.act.famLink(S(), id), 'Linking. This takes a few seconds.'); }, famPay: k => { const n = k === 'x' ? amount(document.querySelector('#famamt').value) : Math.floor(S().cash * +k), r = GB.act.famPay(S(), n, F.key()); tell(r, r.ok && `${usd(r.paid)} is on its way.`); },
+    famRun: id => tell(GB.act.famRun(S(), +id), 'Done.'), famCutAsk: () => u.ask('Unlink the games?', 'Money already sent stays where it is. You can link them again whenever you like.', 'famCut', 0, 'Unlink'), famCut: () => { if (tell(GB.act.famCut(S()), 'Unlinked.')) u.shut(); },
+  };
+  return { views, go };
 };
 
 document.body.insertAdjacentHTML('afterbegin', ART.defs);
@@ -1580,6 +1683,20 @@ const SYNC = o => {
     }
     clash = null; note = ''; warned = refused = false;
   }
+  /* The other game, read only. o.peer = { name, got(game, info) }. Nothing here ever writes to its file.
+     got() answers true when something happened that the player should keep. Fresh figures alone do not count as playing, so they never cause a clash.
+     got() must be safe to call again with the same game: it runs again after undo, after a restore and after a switch. */
+  let mate = null, mateSha = '', asked = 0, mateNote = '';
+  async function meet() {
+    if (!o.peer || !on() || refused) return; asked = Date.now();
+    try {
+      const r = await call(`${API}/contents/${o.peer.name}.save`); if (r.status === 404) { mateNote = 'none'; return; } if (!r.ok) throw bad(r);
+      const j = await r.json(); if (j.sha !== mateSha) { const x = await unpack(j.content), g = x.g === o.peer.name && parse(x.text); if (!g) throw new Error('unreadable'); mate = { game: g, at: x.at, dev: x.dev }; mateSha = j.sha; } mateNote = '';
+    } catch (e) { mateNote = 'away'; return; }
+    greet();
+  }
+  const greet = () => { if (mate && on() && !clash && !checking && !document.hidden && !o.busy()) { try { const calm = !dirty(); if (!o.peer.got(mate.game, mate) && calm) { o.save(); st.base = hash(get(o.key) || ''); keep(); } } catch (e) { console.error(e); } } };
+  const ask = () => chain = chain.then(meet);
   const say = e => e.status === 401 ? 'Your sync code has expired or was turned off. Enter a new one.' : e.status === 403 || e.status === 429 ? 'The online copy cannot be changed right now. It will try again.' : e.status === 404 ? 'Your sync code does not have access to the save storage.' : e.message === 'unreadable' ? 'The online copy could not be read, so nothing was changed.' : 'No connection. Your game is safe on this device and will sync later.';
   const sync = () => chain = chain.then(work).catch(e => { note = say(e); rest = Date.now() + 30000; refused = e.status === 401 || e.status === 404; if (refused && !warned) { warned = true; o.toast(note); } });
 
@@ -1626,15 +1743,16 @@ const SYNC = o => {
   const raw = get(o.key); if (on() && raw && hash(raw) === st.base) { o.save(); st.base = hash(get(o.key)); keep(); }
   setInterval(() => {
     if (!on() || document.hidden || Date.now() < rest) return; if (clash) { if (!o.busy()) choose(); return; }
+    greet(); if (o.peer && Date.now() - asked > 90000) ask();
     const t = get(o.key), h = t ? hash(t) : '', still = h === seen; seen = h;
     if (dirty() ? Date.now() - sent > (still ? 8000 : 60000) : Date.now() - (look.t || 0) > 180000) { look.t = Date.now(); sync(); }
   }, 5000);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { away = Date.now(); o.save(); if (on() && dirty() && !clash) sync(); } else if (Date.now() - away > 3000) look(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { away = Date.now(); o.save(); if (on() && dirty() && !clash) sync(); } else if (Date.now() - away > 3000) look().then(ask); });
   addEventListener('online', () => sync());
   // The Mac app waits for this before it closes.
   window.SYNC_LAST = async () => { if (on() && !clash) { o.save(); if (dirty()) await sync(); } return true; };
-  look();
-  return { panel, status, get on() { return on(); }, get checking() { return checking; }, sync };
+  look().then(ask);
+  return { panel, status, get on() { return on(); }, get checking() { return checking; }, sync, ask, get mate() { return on() ? mate : null; }, get mateNote() { return on() ? mateNote : 'off'; } };
 };
 
 // Shared by both games: trophies and records that outlive a playthrough, charts, sound and touch, search, and the guide.
@@ -1731,7 +1849,7 @@ const EXTRAS = o => {
   const saveFile = async (name, text) => { if (window.NATIVE) return NATIVE.export(name, text); const f = new File([text], name, { type: 'application/json' }); if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === 'AbortError') return; } } const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
   let s = read(KEY, null), fresh = !GB.valid(s), tab = 'home', city = 'austin', filter = 'all', more = 12, speed = 0, pace = 1, resume = 0, form = null, held = false;
   if (fresh) s = GB.create(COMPANY); else GB.upgrade(s);
-  const save = () => write(KEY, s);
+  const save = () => { GB.FAMILY.ready(s); write(KEY, s); };
   const backup = () => { const b = read(BACK, []).filter(x => x.day < s.day); b.push({ day: s.day, s: JSON.parse(JSON.stringify(s)) }); write(BACK, b.slice(-4)); };
   const toast = t => { $('#toast').textContent = t; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', 3800); };
 
@@ -1875,6 +1993,8 @@ const EXTRAS = o => {
   function side() {
     const over = s.loans.filter(l => l.overdue), sum = over.reduce((t, l) => t + l.overdue, 0);
     let o = over.length ? `<div class="alert"><h3>${usd(sum)} in overdue loans</h3><p class="small">Late fees grow daily, and the bank can seize an asset on day ${Math.min(...over.map(l => l.since + 120))}. Refinancing spreads it over 36 months.</p>${btn('refiAll', 0, 'Refinance overdue loans', 'p')}</div>` : '';
+    const bill = s.tax.owed || 0, low = s.cash < 0, inv = GB.MARKET.holding(s, true) + GB.MARKET.holding(s, false) + GB.MARKET.bondsValue(s) >= 1;
+    if (bill || low) o += `<div class="alert"><h3>${bill ? `${usd(bill)} of tax still to pay` : `You are ${usd(-s.cash)} below zero`}</h3><p class="small">${bill ? 'It has no interest, and it is paid as cash comes in.' : 'No loan was taken out.'} ${inv ? 'You can also sell just enough of your investments to clear it.' : 'Selling something would clear it.'}</p>${inv ? btn('raise', 0, 'Sell enough to clear it', 'p') : ''}</div>`;
     const soon = dueSoon(); if (soon.sum > s.cash) o += `<div class="alert"><h3>${usd(soon.sum)} due by day ${soon.by}</h3><p class="small">That is more than the ${usd(s.cash)} you have. A missed payment hurts your credit score. Refinancing a loan moves its next payment 30 days out.</p>${tab === 'money' ? '' : btn('tab', 'money', 'See loans')}</div>`;
     for (const a of s.offers) { if (a.kind === 'biz') { const b = s.biz.find(x => x.id === a.bid); if (b) o += `<div class="alert"><h3>Trouble at ${esc(b.name)}</h3><p class="small">${a.why}. Pay ${usd(a.cost)}, or close for ${a.days} days and lose about ${usd(GB.bizIncome(s, b) * a.days)}.</p><div class="acts">${btn('yes', a.id, `Pay ${usd(a.cost)}`, 'p', s.cash < a.cost ? 'disabled' : '')}${btn('no', a.id, 'Close for now')}</div></div>`; continue; } const p = s.projects.find(x => x.id === a.pid); if (!p) continue; o += a.kind === 'bulk' ? `<div class="alert"><h3>Bulk offer: ${esc(p.name)}</h3><p class="small">${a.n} homes at ${usd(a.each)} each, ${Math.round(a.each / GB.unitValue(s, p) * 100)}% of market value. ${plural(a.until - s.day, 'day')} left.</p><div class="acts">${btn('yes', a.id, `Take ${usd(a.n * a.each)}`, 'p')}${btn('no', a.id, 'Decline')}</div></div>` : `<div class="alert"><h3>Inspection: ${esc(p.name)}</h3><p class="small">Pay ${usd(a.cost)} to fix it now, or lose ${a.days} days of work.</p><div class="acts">${btn('yes', a.id, `Pay ${usd(a.cost)}`, 'p', s.cash < a.cost ? 'disabled' : '')}${btn('no', a.id, 'Lose the time')}</div></div>`; }
     o += SKY.alerts() + CU.alerts();
@@ -1888,7 +2008,7 @@ const EXTRAS = o => {
     el.innerHTML = html; cache[q] = html; const n = el.querySelector('[data-keep]'); if (n) n.scrollLeft = left;
     if (key) { const t = [...el.querySelectorAll('[data-act]')].find(x => x.dataset.act === key[0] && x.dataset.id === key[1]); if (t) t.focus({ preventScroll: true }); }
   }
-  const NAV = [['home', 'Home', [['home', '']]], ['land', 'Land', [['city', 'Buy land'], ['live', 'City map'], ['hall', 'City hall']]], ['build', 'Projects', [['buildings', 'Buildings'], ['sky', 'Skyscrapers'], ['own', 'Megaprojects'], ['tenders', 'Contracts'], ['safety', 'Insurance']]], ['deals', 'Deals', [['auctions', 'Auctions'], ['partners', 'Partners'], ['rivals', 'Rivals'], ['abroad', 'Abroad']]], ['empire', 'Empire', [['business', 'Businesses'], ['gear', 'Equipment'], ['plants', 'Factories'], ['web', 'Online store'], ['coach', 'Coaches'], ['club', 'Soccer club']]], ['money', 'Money', [['money', 'Loans and cash'], ['stocks', 'Stocks'], ['etfs', 'ETFs'], ['bonds', 'Treasuries'], ['nw', 'Net worth'], ['eco', 'Economy'], ['league', 'League']]], ['firm', 'Company', [['team', 'Team'], ['garage', 'Collection'], ['goals', 'Goals and saves'], ['tro', 'Trophies'], ['ch', 'Challenges'], ['leg', 'Legacy']]]];
+  const NAV = [['home', 'Home', [['home', '']]], ['land', 'Land', [['city', 'Buy land'], ['live', 'City map'], ['hall', 'City hall']]], ['build', 'Projects', [['buildings', 'Buildings'], ['sky', 'Skyscrapers'], ['own', 'Megaprojects'], ['tenders', 'Contracts'], ['safety', 'Insurance']]], ['deals', 'Deals', [['auctions', 'Auctions'], ['partners', 'Partners'], ['rivals', 'Rivals'], ['abroad', 'Abroad']]], ['empire', 'Empire', [['business', 'Businesses'], ['gear', 'Equipment'], ['plants', 'Factories'], ['web', 'Online store'], ['coach', 'Coaches'], ['club', 'Soccer club']]], ['money', 'Money', [['money', 'Loans and cash'], ['stocks', 'Stocks'], ['etfs', 'ETFs'], ['bonds', 'Treasuries'], ['nw', 'Net worth'], ['eco', 'Economy'], ['league', 'League']]], ['firm', 'Company', [['team', 'Team'], ['fam', 'Family'], ['garage', 'Collection'], ['goals', 'Goals and saves'], ['tro', 'Trophies'], ['ch', 'Challenges'], ['leg', 'Legacy']]]];
   const group = () => NAV.find(g => g[2].some(x => x[0] === tab));
   function draw() {
     XT.check(); const g = group();
@@ -2009,6 +2129,7 @@ const EXTRAS = o => {
     startBuild: id => { if (tell(GB.act.build(s, +id, { ...form, mode: form.mode ? 'rent' : 'sell' }), 'Work has started.')) shut(); },
     buyBuild: id => { if (tell(GB.act.buyLot(s, +id))) go.startBuild(id); },
     building: id => { const p = find('projects', +id); if (p) buildingDialog(p); }, keepBuilding: id => { GB.act.setMode(s, +id, form.mode ? 'rent' : 'sell'); if (tell(GB.act.setAsk(s, +id, form.ask / 100), 'Saved.')) shut(); },
+    raise: () => { const r = GB.act.raise(s); tell(r, r.ok && `Sold ${usd(r.got)} of investments.`); },
     sellBuilding: id => { const r = GB.act.sellBuilding(s, +id); if (tell(r, r.ok && `Sold for ${usd(r.got)}.`)) shut(); },
     tender: id => { const t = find('tenders', +id); if (t) tenderDialog(t); }, placeBid: id => { const t = find('tenders', +id); if (t && tell(GB.act.bid(s, t.id, t.est * form.m / 100), `Bid placed. Results on day ${t.closes}.`)) shut(); },
     payOverdue: id => { const r = GB.act.payOverdue(s, +id); tell(r, r.ok && `Paid ${usd(r.paid)}.`); }, payOff: id => tell(GB.act.payOff(s, +id), 'Loan paid off.'),
@@ -2026,7 +2147,7 @@ const EXTRAS = o => {
     rename: () => { const f = $('#cname'), r = GB.act.rename(s, f.value); f.blur(); tell(r, 'Name saved.'); },
     export: () => saveFile(`groundbreak-day-${s.day}.json`, JSON.stringify(s)),
     import: () => $('#file').click(),
-    restoreAsk: d => ask(`Go back to day ${d}?`, `You are on day ${s.day}. Everything since day ${d} will be undone.`, 'restore', d, 'Go back'), restore: d => { const b = read(BACK, []).find(x => x.day === +d); if (b && GB.valid(b.s)) { const un = s.ch ? s.ch.undo + 1 : 0; s = GB.upgrade(b.s); if (s.ch && !s.ch.over) s.ch.undo = un; save(); toast(`Back to day ${d}.`); } else toast('That backup could not be read.'); resume = 0; shut(); },
+    restoreAsk: d => ask(`Go back to day ${d}?`, `You are on day ${s.day}. Everything since day ${d} will be undone.`, 'restore', d, 'Go back'), restore: d => { const b = read(BACK, []).find(x => x.day === +d); if (b && GB.valid(b.s)) { const un = s.ch ? s.ch.undo + 1 : 0; const now = s; s = GB.upgrade(b.s); GB.FAMILY.carry(now, s); if (s.ch && !s.ch.over) s.ch.undo = un; save(); toast(`Back to day ${d}.`); } else toast('That backup could not be read.'); resume = 0; shut(); },
     resetAsk: () => ask('Start over from day 361?', keeps(), 'reset', 0, 'Start from day 361'), reset: () => begin(COMPANY),
     newAsk: () => open(`<div><h2>Start from day 1?</h2><p class="soft">${keeps()}</p></div><div><label for="newname">Company name</label><input type="text" id="newname" maxlength="40" value="${esc(s.company)}"></div>${foot(btn('newGame', 0, 'Start from day 1', 'p'))}`),
     newGame: () => begin(GB.startup($('#newname').value)),
@@ -2037,6 +2158,8 @@ const EXTRAS = o => {
   Object.assign(go, SKY.go, { skyHere: c => { SKY.go.skyCity(c); go.tab('sky'); } });
   const CU = CITYUI({ get s() { return s; }, get city() { return city; }, set city(v) { city = v; }, esc, usd, plural, btn, val, line, fact, foot, open, shut, box, tell, ask, toast, keeps, swap, run: (a, id) => { go[a](id); draw(); } });
   Object.assign(views, CU.views); Object.assign(go, CU.go);
+  const FU = FAMILYUI({ get s() { return s; }, sync: () => SY, esc, usd, btn, val, tell, ask, shut, toast, draw: () => draw() }); Object.assign(views, FU.views); Object.assign(go, FU.go);
+  const heard = g => { const l = GB.FAMILY.hear(s, g), told = l.filter(Boolean); if (told.length) { save(); toast(told.pop()); } if (l.length && !/INPUT|SELECT|TEXTAREA/.test((document.activeElement || {}).tagName || '')) draw(); return told.length > 0; };
   const XT = EXTRAS({ game: 'groundbreak', esc, usd, native: 1, state: () => s, who: g => g.company, edited: () => false, trophies: CU.TRO, records: CU.REC, index: CU.index, guide: CU.GUIDE, toast, shut, draw: () => draw(), again: () => draw(), open: h => open(h), close: '<button class="b" data-close>Close</button>' }); CU.use(XT);
   document.addEventListener('click', e => {
     const c = e.target.closest('[data-close]'); if (c) { shut(); draw(); return; }
@@ -2072,7 +2195,7 @@ const EXTRAS = o => {
   // The clock only runs while time is moving, so a paused game uses no power.
   const wake = () => { if (!tick.on && speed) { tick.on = true; last = performance.now(); requestAnimationFrame(tick); } };
   window.addEventListener('pagehide', save);
-  const SY = SYNC({ name: 'groundbreak', key: KEY, valid: GB.valid, blank: g => g.day === g.first && !g.land.length && !g.projects.length, label: g => `${g.company}, day ${g.day.toLocaleString('en-US')}`, save, busy: () => box().open, toast, shut, open, close: '<button class="b" data-close>Close</button>', apply: g => { shut(); s = GB.upgrade(g); fresh = false; speed = 0; resume = 0; save(); draw(); } });
+  const SY = SYNC({ name: 'groundbreak', peer: { name: 'heirloom', got: heard }, key: KEY, valid: GB.valid, blank: g => g.day === g.first && !g.land.length && !g.projects.length, label: g => `${g.company}, day ${g.day.toLocaleString('en-US')}`, save, busy: () => box().open, toast, shut, open, close: '<button class="b" data-close>Close</button>', apply: g => { shut(); s = GB.upgrade(g); fresh = false; speed = 0; resume = 0; save(); draw(); } });
   draw(); if (fresh) welcome(); wake();
 })();
 </script><script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js'); if (navigator.storage && navigator.storage.persist) navigator.storage.persist();</script></body></html>
